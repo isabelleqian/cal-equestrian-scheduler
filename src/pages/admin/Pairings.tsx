@@ -3,12 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import GroupsView from '../../components/GroupsView';
 import GroupEditor from '../../components/GroupEditor';
 import { getCoach, getRoster, rosterToMembers, savePairing, toSavedData, type RosterEntry } from '../../lib/api';
-import { useAuth } from '../../lib/auth';
 import { downloadText, pairingCsv } from '../../lib/csv';
 import { generatePairings, summarize, type Group, type PairingOption } from '../../lib/pairing';
 
 export default function Pairings() {
-  const { session } = useAuth();
   const nav = useNavigate();
   const [roster, setRoster] = useState<RosterEntry[] | null>(null);
   const [coach, setCoach] = useState<number[]>([]);
@@ -50,7 +48,7 @@ export default function Pairings() {
 
   const save = async (groups: Group[], label: string, select: boolean) => {
     const s = summarize(groups, members, coach);
-    await savePairing(label, toSavedData({ groups, ...s }, roster), session?.user.email ?? '', select);
+    await savePairing(label, toSavedData({ groups, ...s }, roster), 'admin', select);
     nav('/admin/saved');
   };
 

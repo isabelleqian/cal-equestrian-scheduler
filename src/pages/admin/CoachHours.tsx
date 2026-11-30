@@ -1,10 +1,8 @@
 import { useEffect, useState } from 'react';
 import Grid from '../../components/Grid';
 import { getCoach, saveCoach } from '../../lib/api';
-import { useAuth } from '../../lib/auth';
 
 export default function CoachHours() {
-  const { session } = useAuth();
   const [saved, setSaved] = useState<Set<number> | null>(null);
   const [draft, setDraft] = useState<Set<number>>(new Set());
   const [meta, setMeta] = useState('');
@@ -25,7 +23,7 @@ export default function CoachHours() {
 
   const save = async () => {
     try {
-      await saveCoach([...draft].sort((a, b) => a - b), session?.user.email ?? '');
+      await saveCoach([...draft].sort((a, b) => a - b), 'admin');
       await load();
       setMsg({ ok: true, text: 'Coach hours saved.' });
     } catch (e) {

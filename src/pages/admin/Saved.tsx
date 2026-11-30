@@ -13,12 +13,10 @@ import {
   type RosterEntry,
   type SavedPairing,
 } from '../../lib/api';
-import { useAuth } from '../../lib/auth';
 import { downloadText, pairingCsv } from '../../lib/csv';
 import { summarize, type Group } from '../../lib/pairing';
 
 export default function Saved() {
-  const { session } = useAuth();
   const [list, setList] = useState<SavedPairing[] | null>(null);
   const [roster, setRoster] = useState<RosterEntry[]>([]);
   const [coach, setCoach] = useState<number[]>([]);
@@ -47,7 +45,7 @@ export default function Saved() {
 
   const saveEdit = async (groups: Group[], label: string, select: boolean) => {
     const s = summarize(groups, members, coach);
-    await savePairing(label, toSavedData({ groups, ...s }, roster), session?.user.email ?? '', select);
+    await savePairing(label, toSavedData({ groups, ...s }, roster), 'admin', select);
     setEditing(null);
     setOpen(null);
     await load();

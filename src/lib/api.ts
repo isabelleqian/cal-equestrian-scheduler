@@ -1,4 +1,3 @@
-import { supabase } from './supabase';
 import type { Group, Member, PairingOption, Unplaced } from './pairing';
 
 export interface Profile {
@@ -34,106 +33,298 @@ export interface SavedPairing {
   data: SavedPairingData;
 }
 
-function check<T>(res: { data: T; error: { message: string } | null }): T {
-  if (res.error) throw new Error(res.error.message);
-  return res.data;
-}
-
-export async function getMyProfile(uid: string): Promise<Profile | null> {
-  return check(await supabase.from('profiles').select('*').eq('id', uid).maybeSingle()) as Profile | null;
-}
-
-export async function saveMyProfile(p: { id: string; email: string; name: string; is_driver: boolean }) {
-  check(await supabase.from('profiles').upsert(p));
-}
-
-export async function getMyAvailability(uid: string): Promise<AvailabilityRow | null> {
-  return check(
-    await supabase.from('availability').select('*').eq('user_id', uid).maybeSingle(),
-  ) as AvailabilityRow | null;
-}
-
-export async function saveMyAvailability(uid: string, slots: number[]): Promise<AvailabilityRow> {
-  return check(
-    await supabase
-      .from('availability')
-      .upsert({ user_id: uid, slots, updated_at: new Date().toISOString() })
-      .select()
-      .single(),
-  ) as AvailabilityRow;
-}
-
-export async function checkIsAdmin(): Promise<boolean> {
-  const { data, error } = await supabase.rpc('is_admin');
-  if (error) return false;
-  return Boolean(data);
-}
-
 export interface CoachRow {
   slots: number[];
   updated_at: string;
   updated_by: string | null;
 }
 
-export async function getCoach(): Promise<CoachRow> {
-  const row = check(await supabase.from('coach_availability').select('*').eq('id', 1).maybeSingle()) as CoachRow | null;
-  return row ?? { slots: [], updated_at: '', updated_by: null };
-}
-
-export async function saveCoach(slots: number[], email: string) {
-  check(await supabase.from('coach_availability').upsert({ id: 1, slots, updated_by: email }));
-}
-
-// ---------------- admin ----------------
 export interface RosterEntry extends Profile {
   slots: number[];
   availability_updated_at: string | null;
 }
 
+// ---------------- Google Script Configuration ----------------
+
+const STORAGE_URL_KEY = 'cal_equestrian_script_url';
+const LOCAL_DATA_KEY = 'cal_equestrian_local_data';
+
+export function getGoogleScriptUrl(): string {
+  const custom = localStorage.getItem(STORAGE_URL_KEY);
+  if (custom && custom.trim()) return custom.trim();
+  const envUrl = (import.meta.env.VITE_GOOGLE_SCRIPT_URL as string | undefined)?.trim();
+  return envUrl || '';
+}
+
+export function setGoogleScriptUrl(url: string) {
+  if (!url || !url.trim()) {
+    localStorage.removeItem(STORAGE_URL_KEY);
+  } else {
+    localStorage.setItem(STORAGE_URL_KEY, url.trim());
+  }
+}
+
+export const isConfigured = Boolean(getGoogleScriptUrl());
+
+// ---------------- Local Fallback Storage ----------------
+
+interface LocalStore {
+  roster: RosterEntry[];
+  coach: CoachRow;
+  pairings: SavedPairing[];
+}
+
+function getLocalStore(): LocalStore {
+  try {
+    const raw = localStorage.getItem(LOCAL_DATA_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {
+    // fallback
+  }
+  return {
+    roster: [],
+    coach: { slots: [], updated_at: '', updated_by: null },
+    pairings: [],
+  };
+}
+
+function saveLocalStore(store: LocalStore) {
+  localStorage.setItem(LOCAL_DATA_KEY, JSON.stringify(store));
+}
+
+// ---------------- Transport ----------------
+
+async function postToScript(body: Record<string, unknown>): Promise<{ ok: boolean; [key: string]: unknown }> {
+  const url = getGoogleScriptUrl();
+  if (!url) {
+    return handleLocalPost(body);
+  }
+
+  // Use text/plain body without Content-Type header to bypass CORS preflight
+  const res = await fetch(url, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Server error occurred');
+  return data;
+}
+
+async function getFromScript(action = 'all'): Promise<{ ok: boolean; [key: string]: unknown }> {
+  const url = getGoogleScriptUrl();
+  if (!url) {
+    return handleLocalGet(action);
+  }
+
+  const u = new URL(url);
+  u.searchParams.set('action', action);
+  u.searchParams.set('_t', Date.now().toString()); // Cache busting
+
+  const res = await fetch(u.toString());
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'Failed to fetch data');
+  return data;
+}
+
+function handleLocalGet(_action: string) {
+  const store = getLocalStore();
+  return {
+    ok: true,
+    roster: store.roster,
+    coach: store.coach,
+    pairings: store.pairings,
+  };
+}
+
+function handleLocalPost(body: Record<string, unknown>) {
+  const store = getLocalStore();
+  const action = body.action as string;
+
+  if (action === 'saveAvailability') {
+    const email = String(body.email || '').trim().toLowerCase();
+    const name = String(body.name || '').trim();
+    const isDriver = Boolean(body.is_driver);
+    const slots = (body.slots as number[]) || [];
+    const now = new Date().toISOString();
+
+    const idx = store.roster.findIndex((r) => r.email.toLowerCase() === email);
+    if (idx >= 0) {
+      store.roster[idx] = {
+        ...store.roster[idx],
+        name: name || store.roster[idx].name,
+        is_driver: body.is_driver !== undefined ? isDriver : store.roster[idx].is_driver,
+        slots,
+        updated_at: now,
+        availability_updated_at: now,
+      };
+    } else {
+      store.roster.push({
+        id: 'm_' + Date.now(),
+        name,
+        email,
+        is_driver: isDriver,
+        slots,
+        updated_at: now,
+        availability_updated_at: now,
+      });
+    }
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'saveCoach') {
+    store.coach = {
+      slots: (body.slots as number[]) || [],
+      updated_at: new Date().toISOString(),
+      updated_by: String(body.updated_by || 'admin'),
+    };
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'toggleDriver') {
+    const email = String(body.email || '').toLowerCase();
+    const id = String(body.id || '');
+    const idx = store.roster.findIndex((r) => r.email.toLowerCase() === email || r.id === id);
+    if (idx >= 0) {
+      store.roster[idx].is_driver = Boolean(body.is_driver);
+      saveLocalStore(store);
+      return { ok: true };
+    }
+  }
+
+  if (action === 'deleteMember') {
+    const email = String(body.email || '').toLowerCase();
+    const id = String(body.id || '');
+    store.roster = store.roster.filter((r) => r.email.toLowerCase() !== email && r.id !== id);
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'savePairing') {
+    const id = Date.now();
+    const select = Boolean(body.select);
+    if (select) {
+      store.pairings.forEach((p) => (p.is_selected = false));
+    }
+    store.pairings.unshift({
+      id,
+      created_at: new Date().toISOString(),
+      created_by: String(body.email || 'admin'),
+      label: String(body.label || 'Saved Pairing'),
+      is_selected: select,
+      data: body.data as SavedPairingData,
+    });
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'selectPairing') {
+    const id = Number(body.id);
+    store.pairings.forEach((p) => {
+      p.is_selected = p.id === id;
+    });
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'deletePairing') {
+    const id = Number(body.id);
+    store.pairings = store.pairings.filter((p) => p.id !== id);
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  if (action === 'resetSemester') {
+    store.roster.forEach((r) => {
+      r.slots = [];
+      r.availability_updated_at = null;
+    });
+    store.coach = { slots: [], updated_at: new Date().toISOString(), updated_by: null };
+    store.pairings.forEach((p) => (p.is_selected = false));
+    saveLocalStore(store);
+    return { ok: true };
+  }
+
+  return { ok: true };
+}
+
+// ---------------- Public Application API ----------------
+
 export async function getRoster(): Promise<RosterEntry[]> {
-  const profiles = check(await supabase.from('profiles').select('*').order('name')) as Profile[];
-  const avail = check(await supabase.from('availability').select('*')) as AvailabilityRow[];
-  const byId = new Map(avail.map((a) => [a.user_id, a]));
-  return profiles.map((p) => ({
-    ...p,
-    slots: byId.get(p.id)?.slots ?? [],
-    availability_updated_at: byId.get(p.id)?.updated_at ?? null,
-  }));
+  const data = await getFromScript('roster');
+  return (data.roster as RosterEntry[]) || [];
 }
 
-export function rosterToMembers(roster: RosterEntry[]): Member[] {
-  return roster.map((r) => ({ id: r.id, name: r.name, isDriver: r.is_driver, slots: r.slots }));
+export async function getCoach(): Promise<CoachRow> {
+  const data = await getFromScript('coach');
+  return (data.coach as CoachRow) || { slots: [], updated_at: '', updated_by: null };
 }
 
-export async function adminUpdateProfile(id: string, patch: Partial<Pick<Profile, 'name' | 'is_driver'>>) {
-  check(await supabase.from('profiles').update(patch).eq('id', id));
+export async function saveCoach(slots: number[], email = 'admin') {
+  await postToScript({ action: 'saveCoach', slots, updated_by: email });
 }
 
-export async function adminDeleteProfile(id: string) {
-  check(await supabase.from('profiles').delete().eq('id', id));
+export async function saveMyAvailability(data: {
+  name: string;
+  email: string;
+  is_driver: boolean;
+  slots: number[];
+}): Promise<{ slots: number[]; updated_at: string }> {
+  await postToScript({
+    action: 'saveAvailability',
+    name: data.name,
+    email: data.email,
+    is_driver: data.is_driver,
+    slots: data.slots,
+  });
+  return { slots: data.slots, updated_at: new Date().toISOString() };
+}
+
+export async function getMyAvailability(email: string): Promise<AvailabilityRow | null> {
+  const roster = await getRoster();
+  const entry = roster.find((r) => r.email.toLowerCase() === email.trim().toLowerCase());
+  if (!entry) return null;
+  return {
+    user_id: entry.id,
+    slots: entry.slots,
+    updated_at: entry.availability_updated_at || entry.updated_at || new Date().toISOString(),
+  };
+}
+
+export async function adminUpdateProfile(idOrEmail: string, patch: Partial<Pick<Profile, 'name' | 'is_driver'>>) {
+  if (patch.is_driver !== undefined) {
+    await postToScript({ action: 'toggleDriver', email: idOrEmail, id: idOrEmail, is_driver: patch.is_driver });
+  }
+}
+
+export async function adminDeleteProfile(idOrEmail: string) {
+  await postToScript({ action: 'deleteMember', email: idOrEmail, id: idOrEmail });
 }
 
 export async function listPairings(): Promise<SavedPairing[]> {
-  return check(await supabase.from('pairings').select('*').order('created_at', { ascending: false })) as SavedPairing[];
+  const data = await getFromScript('pairings');
+  return (data.pairings as SavedPairing[]) || [];
 }
 
 export async function savePairing(label: string, data: SavedPairingData, email: string, select: boolean) {
-  if (select) check(await supabase.from('pairings').update({ is_selected: false }).eq('is_selected', true));
-  check(await supabase.from('pairings').insert({ label, data, created_by: email, is_selected: select }));
+  await postToScript({ action: 'savePairing', label, data, email, select });
 }
 
 export async function selectPairing(id: number) {
-  check(await supabase.from('pairings').update({ is_selected: false }).eq('is_selected', true));
-  check(await supabase.from('pairings').update({ is_selected: true }).eq('id', id));
+  await postToScript({ action: 'selectPairing', id });
 }
 
 export async function deletePairing(id: number) {
-  check(await supabase.from('pairings').delete().eq('id', id));
+  await postToScript({ action: 'deletePairing', id });
 }
 
 export async function resetSemester() {
-  const { error } = await supabase.rpc('reset_semester');
-  if (error) throw new Error(error.message);
+  await postToScript({ action: 'resetSemester' });
+}
+
+export function rosterToMembers(roster: RosterEntry[]): Member[] {
+  return roster.map((r) => ({ id: r.id || r.email, name: r.name, isDriver: r.is_driver, slots: r.slots }));
 }
 
 export function toSavedData(
@@ -143,8 +334,9 @@ export function toSavedData(
   const names: Record<string, string> = {};
   const emails: Record<string, string> = {};
   roster.forEach((r) => {
-    names[r.id] = r.name;
-    emails[r.id] = r.email;
+    const key = r.id || r.email;
+    names[key] = r.name;
+    emails[key] = r.email;
   });
   return {
     groups: option.groups,
